@@ -1,8 +1,12 @@
+import {Journal,executeDurable,reconcile} from './durable.mjs';
 import http from 'node:http';import {readFile} from 'node:fs/promises';import {fileURLToPath} from 'node:url';import {randomBytes} from 'node:crypto';
 import {ClothsyClient} from './provider.mjs';import {InputError,makeBoard,fingerprint,execute,view} from './workflow.mjs';
 const publicRoot=fileURLToPath(new URL('./public/',import.meta.url));
-export function createApp({key=process.env.CLOTHSY_API_KEY,client=new ClothsyClient({key})}={}){
- const sessions=new Map(),boards=new Map();let active=0;
+export function createApp({key=process.env.CLOTHSY_API_KEY,client=new ClothsyClient({key}),stateDirectory}={}){
+ const sessions=new Map(),boards=new Map();let active=0;const journal=stateDirectory?new Journal(stateDirectory):null;
+ if(journal)for(const b of journal.load()){if(Date.parse(b.expiresAt)>Date.now()){boards.set(b.id,b);sessions.set(b.owner,Date.parse(b.expiresAt));}}
+ let recovering=!!journal&&!!key;
+ if(recovering)queueMicrotask(async()=>{try{for(const b of boards.values()){if(!['success','partial'].includes(b.status)){active++;try{await reconcile(b,client,journal);}catch{b.status='attention';journal.save(b);}finally{active--;}}}}finally{recovering=false;}});
  const send=(res,status,data)=>{res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(data));};
  return http.createServer(async(req,res)=>{
   res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' blob: data: https:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
@@ -26,8 +30,8 @@ export function createApp({key=process.env.CLOTHSY_API_KEY,client=new ClothsyCli
     const requestKey=req.headers['idempotency-key'];if(typeof requestKey!=='string'||!/^[a-zA-Z0-9_-]{8,128}$/.test(requestKey))throw new InputError('A valid request key is required.');
     const existing=[...boards.values()].find(b=>b.owner===sid&&b.requestKey===requestKey);
     if(existing){if(existing.fingerprint!==fingerprint(input)){send(res,409,{error:'Request key already belongs to different images.'});return;}send(res,200,view(existing));return;}
-    if(active>=2||[...boards.values()].filter(b=>b.owner===sid).length>=5){send(res,429,{error:'Board limit reached. Wait for existing work to finish.'});return;}
-    const b=makeBoard(sid,requestKey,input);boards.set(b.id,b);active++;execute(b,client).finally(()=>active--);send(res,202,view(b));return;
+    if(recovering||active>=2||[...boards.values()].filter(b=>b.owner===sid).length>=5){send(res,429,{error:'Board limit reached. Wait for existing work to finish.'});return;}
+    const b=makeBoard(sid,requestKey,input);boards.set(b.id,b);active++;(journal?executeDurable(b,client,journal):execute(b,client)).catch(()=>{b.status='attention';}).finally(()=>active--);send(res,202,view(b));return;
    }
    const assets={'/':['index.html','text/html'],'/app.mjs':['app.mjs','text/javascript'],'/resume.mjs':['resume.mjs','text/javascript'],'/style.css':['style.css','text/css']};
    if(req.method==='GET'&&assets[path]){const [f,type]=assets[path];res.writeHead(200,{'Content-Type':type,'Cache-Control':'no-store'});res.end(await readFile(publicRoot+f));return;}
@@ -35,4 +39,4 @@ export function createApp({key=process.env.CLOTHSY_API_KEY,client=new ClothsyCli
   }catch(e){send(res,e instanceof InputError?400:500,{error:e instanceof InputError?e.message:'Request could not be completed.'});}
  });
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)){const port=Number(process.env.PORT||8786);createApp().listen(port,'127.0.0.1',()=>console.log(`WardrobeRelay local app: http://127.0.0.1:${port} (${process.env.CLOTHSY_API_KEY?'provider configured':'provider NOT configured'})`));}
+if(process.argv[1]===fileURLToPath(import.meta.url)){const port=Number(process.env.PORT||8786);createApp({stateDirectory:process.env.WARDROBE_STATE_DIR||'.wardroberelay-state'}).listen(port,'127.0.0.1',()=>console.log(`WardrobeRelay local app: http://127.0.0.1:${port} (${process.env.CLOTHSY_API_KEY?'provider configured':'provider NOT configured'})`));}

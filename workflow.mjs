@@ -31,7 +31,7 @@ export async function execute(board,client,{wait=sleep,now=Date.now,pollInterval
    const end=now()+pollDeadline;
    while(now()<end){await wait(pollInterval);const r=await client.get(item.providerId);if(r.status==='success'){item.status='success';item.resultUrl=r.resultUrl;break;}if(r.status==='failed'){item.status='failed';item.errorCode='TRYON_FAILED';break;}}
    if(item.status==='pending'){item.status='timed_out';item.errorCode='POLL_DEADLINE';}
-  }catch(e){item.status='failed';item.errorCode=safeCode(e);}
+  }catch(e){if(e?.crash)throw e;item.status='failed';item.errorCode=safeCode(e);}
  }
  board.status=board.items.every(i=>i.status==='success')?'success':board.items.some(i=>i.status==='success')?'partial':'failed';delete board.input;
 }
